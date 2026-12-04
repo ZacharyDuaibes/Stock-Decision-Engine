@@ -1,0 +1,24 @@
+name: Portfolio checks
+on: [push, pull_request]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: python -m pytest
+      - run: docker compose up --build --wait
+      - name: Exercise the running stack
+        run: |
+          curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://localhost:8000/openapi.json >/dev/null
+          id=$(curl -fsS -H 'Content-Type: application/json' -d '{"holdings":[{"symbol":"ABC","market_value":"25"}]}' http://localhost:8000/books | jq -er .book_id)
+          curl -fsS "http://localhost:8000/books/$id/weights" | jq -e '.positions == [{"symbol":"ABC","weight":"1"}]'
+          curl -fsS -H 'Content-Type: application/json' -d '{"shocks":[{"symbol":"ABC","percent":"-100"}]}' "http://localhost:8000/books/$id/scenarios" | jq -e '(.portfolio_impact | tonumber) == -1 and .positions[0].after == null'
+          docker compose exec -T cache redis-cli DBSIZE | grep -x 2
+          docker compose exec -T db psql -U portfolio -Atc "SELECT hypertable_name FROM timescaledb_information.hypertables" | grep -x daily_prices
+      - if: always()
+        run: docker compose down -v

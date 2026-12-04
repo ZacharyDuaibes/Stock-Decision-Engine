@@ -1,40 +1,65 @@
 # Stock Decision Engine
 
-**Status: Early implementation.** A local Python command-line tool that reads a holdings CSV (comma-separated values file), ranks positions by their share of total portfolio value, and calculates the effect of price changes you enter. It provides no market forecasts or trading recommendations.
+A local Python backend and CLI for ranking portfolio holdings by weight and evaluating user-entered price shocks. The API persists holdings in PostgreSQL, caches results in Redis, and supports a separate daily price import into TimescaleDB.
 
-## Run locally
+## Start the backend
 
-Use Python 3. The tool uses only modules included with Python. From a terminal:
+From the repository root with Docker Compose installed:
 
 ```bash
-git clone https://github.com/ZacharyDuaibes/Stock-Decision-Engine.git
-cd Stock-Decision-Engine
+docker compose up --build -d
+```
+
+The API listens on http://localhost:8000 with interactive documentation at http://localhost:8000/docs. Compose initializes the schema on first startup and keeps the database in a named volume. Stop the stack with `docker compose down`.
+
+## Create and query a book
+
+These examples use curl and jq. Supply decimal inputs as JSON strings. Each submission creates an immutable book. Duplicate symbols are merged after trimming whitespace and converting to uppercase. Values must be finite, nonnegative, in one currency, and sum to a positive total.
+
+```bash
+base=http://localhost:8000
+book=$(curl -fsS "$base/books" -H 'Content-Type: application/json' -d '{
+  "holdings":[{"symbol":"AAPL","market_value":"600"},{"symbol":"MSFT","market_value":"400"}]
+}' | jq -er .book_id)
+curl -fsS "$base/books/$book/weights"
+curl -fsS "$base/books/$book/scenarios" -H 'Content-Type: application/json' \
+  -d '{"shocks":[{"symbol":"AAPL","percent":"-20"}]}'
+```
+
+Weights, before/after shares, and portfolio impact are decimal strings in fractional units. This scenario returns a portfolio impact of −0.12 (−12%). AAPL contributes −12 percentage points and MSFT contributes zero. After weights are null if the book loses all value. The API returns 404 for an unknown book and 422 for invalid inputs.
+
+## Import daily market data
+
+Use Yahoo Finance symbols in the book. Dates are inclusive.
+
+```bash
+docker compose exec -T api python ingest.py "$book" 2024-01-02 2024-01-31
+docker compose exec -T db psql -U portfolio -c 'SELECT * FROM daily_prices ORDER BY day DESC, symbol LIMIT 10'
+```
+
+The batch stores daily close and volume. It skips weekends, leaves missing sessions absent, and reports the number of rows written and malformed rows skipped. It exits nonzero for partial failures. Rerunning a range updates existing symbol/day pairs. A persistent rate limit stops the batch. Imported prices are independent of snapshot market values.
+
+## CLI
+
+With Python 3, run from the repository root. The standalone CLI uses only the standard library. Supply a CSV with `symbol` and `market_value` headers.
+
+```bash
 python3 portfolio.py examples/sample_holdings.csv
 python3 portfolio.py examples/sample_holdings.csv --shock AAA -20 --shock BBB -10
 ```
 
-The first command that runs Python prints `AAA: 50.0%`, `BBB: 30.0%`, and `CCC: 20.0%` on separate lines. The second prints:
+The sample ranks AAA (50%), BBB (30%), then CCC (20%). The shocks produce a −13% portfolio move. Each optional `--shock SYMBOL PERCENT` sets a relative change for one holding. The minimum is −100%, and omitted symbols retain their starting values.
 
-```text
-Portfolio impact: -13.0%
-Symbol        Before     After   Impact (pp)
-AAA            50.0%     46.0%         -10.0
-BBB            30.0%     31.0%          -3.0
-CCC            20.0%     23.0%          +0.0
+## Development checks
+
+```bash
+python3.12 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements-dev.txt
+ruff check .
+python -m pytest
 ```
 
-Use the [sample CSV](examples/sample_holdings.csv) as a template. Your file must have `symbol` and `market_value` headers, nonempty symbols, and finite, nonnegative values with a positive total. Supply market values in one currency. The tool combines rows with the same symbol after trimming whitespace and converting it to uppercase.
+GitHub Actions runs lint, the tests, and a Compose smoke test on pushes and pull requests. See [architecture and roadmap](ARCHITECTURE.md) for component boundaries and limitations.
 
-Each `--shock SYMBOL PERCENT` supplies one hypothetical price change. For example, `-20` means a 20% drop. Repeat the option for different holdings. Unspecified holdings keep their input value. `After` is the holding’s share of the new total. `Impact (pp)` is its contribution to the portfolio move in percentage points. If the entire portfolio goes to zero, the new weights are shown as `N/A`.
-
-## Roadmap (planned)
-
-- Build a backend service with an API for other programs, a time-series store for dated market data, and a cache for reusing recent results. Add automated tests, continuous integration (CI) to run checks on code changes, and containers for repeatable setup.
-- Build a small model to estimate next-week realized volatility for each holding, meaning how much its returns vary during that week. Compare it with simple baselines such as last week’s observed volatility using walk-forward evaluation, which forecasts one future period at a time using only data available beforehand.
-- Use those estimates to size hypothetical shocks in the scenario calculations. The model’s target is the magnitude of fluctuation. It will provide neither a price target nor a prediction of direction.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the current data flow, design decisions, testing status, and interview notes.
-
-## License
-
-[MIT](LICENSE). Project owner and contributor: Zachary Duaibes.
+[MIT license](LICENSE).

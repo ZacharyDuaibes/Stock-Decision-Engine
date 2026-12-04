@@ -1,67 +1,65 @@
 # Architecture
 
-## Overview
+## Overview and status
 
-Stock Decision Engine is an early-stage Python CLI. It loads a local snapshot of holdings, ranks positions by portfolio weight, and calculates the impact of user-supplied price shocks. It provides no price forecasts or trading recommendations.
+The local backend stores immutable holdings books, returns ranked position weights, and evaluates explicit price shocks. The standalone CSV CLI uses the same calculations. A separate batch imports daily close and volume. Neither input path provides trading recommendations or price forecasts.
 
 ## Data flow
 
 ```mermaid
 flowchart TD
-    File["Holdings CSV"] --> Load["CLI loads holdings and computes weights"]
-    Load --> Sort["Sort by starting weight"]
-    Sort --> Mode{"Shocks supplied?"}
-    Mode -->|No| Rank["Format ranked weights"]
-    Mode -->|Yes| Scenario["Apply shocks and recompute weights"]
-    Rank --> Terminal["Terminal output"]
-    Scenario --> Terminal
+    CSV["Holdings CSV"] --> CLI
+    CLI --> Core["Holdings and scenario math"]
+    Core --> Output["Terminal output"]
+    Client["HTTP client"] --> API
+    API <--> Redis["Redis result cache"]
+    API <--> DB["PostgreSQL holdings"]
+    API <--> Core
+    DB --> Batch["Price ingest"]
+    Yahoo["Yahoo daily bars"] --> Batch
+    Batch --> Prices["TimescaleDB daily_prices"]
+    CI["GitHub Actions"] --> Tests["Lint and test suite"]
+    CI --> Stack["Compose smoke test"]
+    Stack --> API
 ```
 
 ## Components
 
-| Component | Responsibility | Code |
+| Component | Responsibility and connections | Code |
 | --- | --- | --- |
-| Holdings input | Supplies `symbol` and `market_value` for each position. | [Sample CSV](examples/sample_holdings.csv) |
-| Holdings loader | Validates required columns and values, trims and uppercases symbols, combines duplicates, and returns each symbol’s share of total market value. | [`portfolio.py`](portfolio.py), `position_weights()` |
-| CLI | Parses the CSV path and repeated `--shock SYMBOL PERCENT` arguments, validates shocks, sorts positions by starting weight, and runs the requested calculation. | [`portfolio.py`](portfolio.py), `main()` through `stressed_total` |
-| Terminal output | Prints ranked weights or a scenario summary with portfolio impact, before and after weights, and per-position impact in percentage points. Both outputs use starting-weight order. | [`portfolio.py`](portfolio.py), `main()` print calls |
-
-Each position’s contribution is its starting weight multiplied by its shock as a fraction. Unspecified shocks are zero. For example, a 50% position shocked by −20% contributes −10 percentage points. The CLI sums contributions for the portfolio impact and computes after weights by dividing each stressed position value by the stressed total.
+| CLI | Reads UTF-8 CSV, invokes the core, and formats percentages for the terminal. | [portfolio.py](portfolio.py) |
+| Calculations | Merges normalized tickers, preserves input order for ties, and ranks by descending weight. Each contribution equals starting weight times relative shock. After weights divide stressed values by their new total. | [core.py](core.py) |
+| HTTP API | Accepts decimal strings, creates books, serves cached or computed results, and serializes decimal results as strings. | [api.py](api.py) |
+| Persistence | Inserts a book in one transaction. An ordinal retains the first occurrence of each symbol. Daily bars are upserted by symbol and day in a separate hypertable. | [storage.py](storage.py), [schema.sql](schema.sql) |
+| Batch import | Reads symbols from a stored book, requests daily bars sequentially, converts timestamps to exchange-local dates, and writes validated observations per symbol. | [ingest.py](ingest.py) |
+| Local stack and CI | Compose starts the three services. Actions runs Ruff, pytest, and an HTTP smoke test that checks Redis entries and hypertable creation. | [compose.yaml](compose.yaml), [Dockerfile](Dockerfile), [checks.yml](.github/workflows/checks.yml), [tests](tests) |
 
 ## Decisions
 
-| Context | Options | Decision and rationale | Trade-off |
-| --- | --- | --- | --- |
-| Runtime for a small local calculator | Python or a compiled executable | Python supplies argument parsing, CSV I/O, and decimal arithmetic in its standard library. | Requires a Python runtime. |
-| Numeric representation for market values and shocks | `float`, integer cents, or `Decimal` | Parse directly to `Decimal` to represent common base-10 inputs exactly and support fractional values. | Division can still round. |
-| Holdings snapshot format | CSV, JSON, or a database | CSV fits tabular holdings and works with spreadsheet exports. | Values are maintained manually and carry no currency, date, or account metadata. |
-| First user interface | CLI, browser UI, or service | A one-shot CLI makes a run reproducible from the file path and arguments alone. | Output is human-readable text, with no structured response or persisted runs. |
-| Scenario inputs | Explicit shocks or modeled price moves | Use one explicit shock per symbol so contributions can be checked directly against the inputs. | Scenarios have no assigned probability or modeled dependence between holdings. |
+| Context | Choice and rationale | Trade-off |
+| --- | --- | --- |
+| HTTP framework | FastAPI over Flask for request validation and generated OpenAPI docs. | The API depends on Pydantic types. |
+| Price history | TimescaleDB over plain PostgreSQL for time partitioning alongside relational holdings in one database. | Deployment requires the extension. |
+| Repeated reads | Redis over a process-local cache shares serialized weight and scenario responses across workers. Keys include a schema version, immutable book ID, and hash of sorted normalized symbol/percent pairs (or a separate weights marker). A replacement snapshot gets a new ID. Entries expire after 300 seconds. | Equivalent percent spellings can occupy separate entries. Redis failure falls back to PostgreSQL and recalculation. |
+| Price source | Yahoo Finance over Stooq for exchange timezone metadata and daily close and volume in one chart response. | The public endpoint can throttle, change, or omit observations. |
+| CLI and HTTP | One shared Python core keeps tickers, ordering, validation, and shock calculations consistent. | Each adapter still handles its own input and output format. |
+| Development environment | Docker Compose over host-installed services pins the database extension and packages the API runtime. | Developers need Docker for the full stack. |
+| Money and inputs | Decimal arithmetic preserves base-10 input values. The CLI retains CSV for spreadsheet exports, while the API accepts JSON snapshots. | Division can round. The client supplies market values in a common currency. |
 
 ## Run and test
 
-Requires Git and Python 3. Run the Python commands from the repository root.
+Start the stack with `docker compose up --build -d`. Create a book with `POST /books`, then use its ID with `GET /books/{id}/weights` or `POST /books/{id}/scenarios`. The [README](README.md) includes complete commands for HTTP calls, batch imports, CLI runs, and local checks.
 
-```bash
-git clone https://github.com/ZacharyDuaibes/Stock-Decision-Engine.git
-cd Stock-Decision-Engine
-python3 portfolio.py --help
-python3 portfolio.py examples/sample_holdings.csv
-python3 portfolio.py examples/sample_holdings.csv --shock AAA -20 --shock BBB -10
-```
-
-The ranking should print `AAA: 50.0%`, `BBB: 30.0%`, and `CCC: 20.0%` in that order. The shock example should print `Portfolio impact: -13.0%` with after weights of `46.0%`, `31.0%`, and `23.0%`, respectively. These are manual checks. The repo has no automated test suite, CI workflow, build, or lint configuration.
+Run `ruff check .` and `python -m pytest` with the development dependencies installed. The core tests cover decimal aggregation, rejection rules and wipeouts. HTTP tests isolate storage and cache behavior. Ingest tests use fixture rows and a simulated rate limit. CI also exercises a running Compose stack.
 
 ## Known limits
 
-- Input is a single snapshot. The tool assumes a common currency and has no live prices, price history, currency conversion, or filings ingest.
-- Market values must be finite and nonnegative, with a positive portfolio total. The file cannot represent short positions.
-- Shocks are instantaneous changes to fixed positions. There is no trading or rebalancing, and holdings do not react to shocks applied to other symbols. A zero stressed total produces `N/A` for all after weights.
-- Weights are rounded independently to one decimal place for display and may sum to slightly more or less than 100%.
-- The script runs in memory and writes to the terminal. There is no backend, database, cache, forecasting model, or recommendation layer.
+- Books represent long-only snapshots with positive total value. The backend has no editing, currency conversion, live valuation, or authentication. Compose exposes only the API on loopback.
+- Shocks apply once per specified symbol and cannot fall below −100%. A total loss yields null after weights in JSON and `N/A` in the CLI. Display rounding can prevent printed weights from summing to exactly 100%.
+- Ingest targets weekday instruments and uses the provider’s close field. Weekend bars are excluded, gaps are never filled, and missing trading days are indistinguishable from holidays without an exchange calendar. Market data does not revalue a book.
+- The importer retries HTTP 429 twice with backoff or a numeric Retry-After of up to 60 seconds. Longer or unsupported retry instructions and exhausted retries stop the batch. Other provider failures are reported per symbol. Successfully committed symbols survive a partial run.
+- The schema initializes on a fresh database volume. There is no migration runner or background scheduler.
 
-## Roadmap (planned, not built)
+## Roadmap (planned)
 
-1. Add a backend with an API, a time-series store for market data, and a cache. Add automated tests, CI, and containers.
-2. Estimate next-week realized volatility per holding. Measure forecast error against baselines such as the previous week’s realized volatility. In walk-forward evaluation, forecast each test week using only data available before that week. The target is return variability, with no price or direction forecast.
-3. Feed volatility estimates into the scenario engine to size hypothetical shocks.
+Build a small per-holding forecaster for next-week realized volatility. Evaluate it against baselines such as the previous week’s realized volatility using walk-forward splits. Use forecast magnitude to size hypothetical scenario shocks.

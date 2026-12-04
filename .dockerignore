@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!requirements.txt
+!core.py
+!storage.py
+!api.py
+!ingest.py
+!portfolio.py

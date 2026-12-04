@@ -1,0 +1,33 @@
+services:
+  api:
+    build: .
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      DATABASE_URL: postgresql://portfolio:portfolio@db/portfolio
+      REDIS_URL: redis://cache:6379/0
+    depends_on:
+      db: {condition: service_healthy}
+      cache: {condition: service_healthy}
+  db:
+    image: timescale/timescaledb:2.18.2-pg16
+    environment:
+      POSTGRES_DB: portfolio
+      POSTGRES_USER: portfolio
+      POSTGRES_PASSWORD: portfolio
+    volumes:
+      - holdings-db:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/100-portfolio.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U portfolio -d portfolio"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  cache:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+volumes:
+  holdings-db:
