@@ -73,7 +73,15 @@ def test_api(monkeypatch):
         ).status_code
         == 422
     )
-    db.clear()
+    assert len(cache) == 2
+    monkeypatch.setattr(api.storage, "book_exists", db.__contains__)
+    monkeypatch.setattr(
+        api.storage, "load_book", lambda _: pytest.fail("unexpected cache miss")
+    )
     assert client.get(url + "/weights").status_code == 200
     assert client.post(url + "/scenarios", json=body).json() == result
+    db.clear()
+    assert client.get(url + "/weights").status_code == 404
+    assert client.post(url + "/scenarios", json=body).status_code == 404
+    monkeypatch.setattr(api.storage, "load_book", db.get)
     assert client.get(f"/books/{uuid4()}/weights").status_code == 404

@@ -20,5 +20,6 @@ jobs:
           curl -fsS -H 'Content-Type: application/json' -d '{"shocks":[{"symbol":"ABC","percent":"-100"}]}' "http://localhost:8000/books/$id/scenarios" | jq -e '(.portfolio_impact | tonumber) == -1 and .positions[0].after == null'
           docker compose exec -T cache redis-cli DBSIZE | grep -x 2
           docker compose exec -T db psql -U portfolio -Atc "SELECT hypertable_name FROM timescaledb_information.hypertables" | grep -x daily_prices
+          docker compose exec -T api python - "$id" 2024-01-02 2024-01-03 < tests/compose_ingest.py
       - if: always()
         run: docker compose down -v

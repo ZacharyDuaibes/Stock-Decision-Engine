@@ -18,6 +18,13 @@ def save_book(values):
     return book_id
 
 
+def book_exists(book_id):
+    with connect() as conn:
+        return conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM holdings WHERE book_id=%s)", (book_id,)
+        ).fetchone()[0]
+
+
 def load_book(book_id):
     with connect() as conn:
         rows = conn.execute(

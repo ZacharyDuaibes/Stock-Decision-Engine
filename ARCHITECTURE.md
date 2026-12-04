@@ -32,7 +32,7 @@ flowchart TD
 | HTTP API | Accepts decimal strings, creates books, serves cached or computed results, and serializes decimal results as strings. | [api.py](api.py) |
 | Persistence | Inserts a book in one transaction. An ordinal retains the first occurrence of each symbol. Daily bars are upserted by symbol and day in a separate hypertable. | [storage.py](storage.py), [schema.sql](schema.sql) |
 | Batch import | Reads symbols from a stored book, requests daily bars sequentially, converts timestamps to exchange-local dates, and writes validated observations per symbol. | [ingest.py](ingest.py) |
-| Local stack and CI | Compose starts the three services. Actions runs Ruff, pytest, and an HTTP smoke test that checks Redis entries and hypertable creation. | [compose.yaml](compose.yaml), [Dockerfile](Dockerfile), [checks.yml](.github/workflows/checks.yml), [tests](tests) |
+| Local stack and CI | Compose starts the three services. Actions runs Ruff, pytest, and an HTTP smoke test that checks Redis entries, hypertable creation, and fixture bar upserts. | [compose.yaml](compose.yaml), [Dockerfile](Dockerfile), [checks.yml](.github/workflows/checks.yml), [tests](tests) |
 
 ## Decisions
 
@@ -40,7 +40,7 @@ flowchart TD
 | --- | --- | --- |
 | HTTP framework | FastAPI over Flask for request validation and generated OpenAPI docs. | The API depends on Pydantic types. |
 | Price history | TimescaleDB over plain PostgreSQL for time partitioning alongside relational holdings in one database. | Deployment requires the extension. |
-| Repeated reads | Redis over a process-local cache shares serialized weight and scenario responses across workers. Keys include a schema version, immutable book ID, and hash of sorted normalized symbol/percent pairs (or a separate weights marker). A replacement snapshot gets a new ID. Entries expire after 300 seconds. | Equivalent percent spellings can occupy separate entries. Redis failure falls back to PostgreSQL and recalculation. |
+| Repeated reads | Redis over a process-local cache shares serialized weight and scenario responses across workers. Keys include a schema version, immutable book ID, and hash of sorted normalized symbol/percent pairs (or a separate weights marker). A replacement snapshot gets a new ID. Entries expire after 300 seconds. Before returning a cache hit, the API checks that the book still exists in PostgreSQL. A missing book returns 404. | Cache hits require one indexed database lookup. Equivalent percent spellings can occupy separate entries. Redis failure falls back to PostgreSQL and recalculation. |
 | Price source | Yahoo Finance over Stooq for exchange timezone metadata and daily close and volume in one chart response. | The public endpoint can throttle, change, or omit observations. |
 | CLI and HTTP | One shared Python core keeps tickers, ordering, validation, and shock calculations consistent. | Each adapter still handles its own input and output format. |
 | Development environment | Docker Compose over host-installed services pins the database extension and packages the API runtime. | Developers need Docker for the full stack. |
@@ -50,7 +50,7 @@ flowchart TD
 
 Start the stack with `docker compose up --build -d`. Create a book with `POST /books`, then use its ID with `GET /books/{id}/weights` or `POST /books/{id}/scenarios`. The [README](README.md) includes complete commands for HTTP calls, batch imports, CLI runs, and local checks.
 
-Run `ruff check .` and `python -m pytest` with the development dependencies installed. The core tests cover decimal aggregation, rejection rules and wipeouts. HTTP tests isolate storage and cache behavior. Ingest tests use fixture rows and a simulated rate limit. CI also exercises a running Compose stack.
+Run `ruff check .` and `python -m pytest` with the development dependencies installed. The core tests cover decimal aggregation, rejection rules and wipeouts. A subprocess test checks the sample CLI output, including all three position rows and the −13.0% impact. HTTP tests cover valid cache hits and stale entries for missing books. Ingest tests use fixture rows and a simulated rate limit. The Compose smoke test imports fixture daily bars for a stored book, then reimports a corrected bar and checks both dates in TimescaleDB. CI makes no live price requests.
 
 ## Known limits
 

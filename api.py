@@ -57,10 +57,12 @@ def read_result(book_id, shocks=None):
     )
     try:
         cached = cache.get(key)
-        if cached:
-            return json.loads(cached)
     except redis.RedisError:
-        pass
+        cached = None
+    if cached:
+        if not storage.book_exists(book_id):
+            raise HTTPException(404, "Unknown book.")
+        return json.loads(cached)
     values = storage.load_book(book_id)
     if not values:
         raise HTTPException(404, "Unknown book.")
